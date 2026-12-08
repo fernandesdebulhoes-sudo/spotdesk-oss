@@ -133,6 +133,27 @@ jobs:
           Copy-Item LICENCE "$dir/LICENCE"
           Set-Content "$dir/BUILD-SOURCE.txt" "Source: ${{ github.repository }} at ${{ github.sha }}; upstream RustDesk 1.5.4; unsigned staging build, not for production."
           Get-FileHash "$dir/rustdesk.exe" -Algorithm SHA256
+      - name: Validate Windows CLI version and package manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Resolve-Path 'flutter/build/windows/x64/runner/Release').Path
+          $exe = Join-Path $dir 'rustdesk.exe'
+          $reported = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $reported -ne '1.5.4') {
+            throw "Unexpected version or exit code: $reported / $LASTEXITCODE"
+          }
+          Write-Host "CLI_VERSION_PASS=$reported"
+          foreach ($required in @('librustdesk.dll','flutter_windows.dll','LICENCE','BUILD-SOURCE.txt','data/flutter_assets')) {
+            if (-not (Test-Path (Join-Path $dir $required))) { throw "Missing $required" }
+          }
+          $lines = Get-ChildItem -LiteralPath $dir -File -Recurse | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($dir.Length + 1).Replace('\','/')
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $rel"
+          }
+          $lines | Set-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.txt') -Encoding utf8
+          Write-Host "PACKAGE_MANIFEST_PASS=$($lines.Count)"
       - name: Upload unsigned staging build
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
