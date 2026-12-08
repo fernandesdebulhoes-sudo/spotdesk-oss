@@ -2641,7 +2641,18 @@ class _AboutState extends State<_About> {
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: 'SpotDesk', children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8.0),
+            child: Text('SpotDesk V1.0 — STAGING',
+                style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+          const Text('Based on RustDesk • GNU AGPL-3.0'),
+          InkWell(
+            onTap: () => launchUrlString(
+                'https://github.com/fernandesdebulhoes-sudo/spotdesk-oss'),
+            child: const Text('SpotDesk source code', style: linkStyle),
+          ),
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
