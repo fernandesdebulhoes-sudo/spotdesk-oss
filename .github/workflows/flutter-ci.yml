@@ -1,8 +1,14 @@
 name: SpotDesk Windows x64 staging
 on:
   workflow_dispatch:
+    inputs:
+      package_r012_only:
+        description: 'Build and test MSI from the verified R012 artifact only'
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 env:
   SCITER_RUST_VERSION: "1.75"
   LLVM_VERSION: "15.0.6"
@@ -11,6 +17,7 @@ env:
   VCPKG_BINARY_SOURCES: "clear"
 jobs:
   generate-bridge:
+    if: ${{ !inputs.package_r012_only }}
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: false
@@ -159,5 +166,94 @@ jobs:
         with:
           name: spotdesk-windows-x64-unsigned-staging
           path: flutter/build/windows/x64/runner/Release/
+          if-no-files-found: error
+          retention-days: 3
+
+  msi-r012:
+    if: ${{ inputs.package_r012_only }}
+    runs-on: windows-2022
+    steps:
+      - name: Checkout packaging source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Retrieve pinned R012 package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://api.github.com/repos/fernandesdebulhoes-sudo/spotdesk-oss/actions/artifacts/16217781160/zip'
+          Invoke-WebRequest -Uri $url -Headers @{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'} -OutFile r012.zip
+          $expected = '3c451ce5c03c2641c0a9f329c8b7fbd6177c8cef19c0e298a8ff8ebf9ccf3478'
+          if ((Get-FileHash r012.zip -Algorithm SHA256).Hash -ne $expected) { throw 'R012 archive hash mismatch' }
+          Expand-Archive -Path r012.zip -DestinationPath payload
+          $dir = (Resolve-Path payload).Path
+          $n = 0
+          foreach ($line in Get-Content "$dir/SHA256SUMS.txt") {
+            if ($line -notmatch '^([a-fA-F0-9]{64})  (.+)$') { throw 'Invalid manifest' }
+            $hash=$Matches[1]; $rel=$Matches[2]
+            $file=[IO.Path]::GetFullPath((Join-Path $dir $rel))
+            if (-not $file.StartsWith($dir+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid manifest path' }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { throw "File mismatch: $rel" }
+            $n++
+          }
+          if ($n -ne 93 -or @(Get-ChildItem $dir -File -Recurse).Count -ne 94) { throw 'Unexpected inventory' }
+          if ((Get-Content "$dir/BUILD-SOURCE.txt" -Raw) -notmatch '7abae2721c72a1bd9c53f9ee1038defff9837e7b') { throw 'Unexpected source commit' }
+          Rename-Item "$dir/rustdesk.exe" SpotDesk.exe
+          Rename-Item "$dir/SHA256SUMS.txt" CI-UNSIGNED-SHA256SUMS.txt
+          Write-Host "PINNED_R012_PASS=$n"
+      - name: Generate and build per-user staging MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install wix --version 4.0.5 --tool-path .wix-tools
+          if ($LASTEXITCODE -ne 0) { throw 'WiX install failed' }
+          python res/msi/spotdesk_staging.py payload SpotDesk.wxs
+          if ($LASTEXITCODE -ne 0) { throw 'WiX generation failed' }
+          New-Item -ItemType Directory -Path output | Out-Null
+          & ./.wix-tools/wix.exe build -arch x64 SpotDesk.wxs -o output/SpotDesk-V1.0-STAGING-x64.msi
+          if ($LASTEXITCODE -ne 0) { throw 'MSI build failed' }
+      - name: Test installation and uninstall on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi=(Resolve-Path output/SpotDesk-V1.0-STAGING-x64.msi).Path
+          $dest=Join-Path $env:LOCALAPPDATA 'SpotDesk-MSI-STAGING'
+          if (Test-Path $dest) { throw 'Unexpected pre-existing installation' }
+          $before=@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue)
+          if ($before.Count -ne 0) { throw 'Unexpected pre-existing service' }
+          $installed=$false
+          try {
+            $p=Start-Process msiexec.exe -ArgumentList @('/i', ('"'+$msi+'"'), '/qn', '/norestart', '/l*v', 'install.log') -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "MSI install failed: $($p.ExitCode)" }
+            $installed=$true
+            $source=(Resolve-Path payload).Path
+            $count=0
+            Get-ChildItem $source -File -Recurse | ForEach-Object {
+              $rel=$_.FullName.Substring($source.Length+1)
+              $target=Join-Path $dest $rel
+              if (-not (Test-Path -LiteralPath $target)) { throw "Missing installed file: $rel" }
+              if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $_.FullName).Hash) { throw "Installed file mismatch: $rel" }
+              $count++
+            }
+            if ($count -ne 94) { throw 'Unexpected installed inventory' }
+            if (@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected service' }
+            if (@(Get-Process -Name SpotDesk,rustdesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected application launch' }
+            Write-Host "MSI_INSTALL_PASS=$count"
+          } finally {
+            if ($installed) {
+              $p=Start-Process msiexec.exe -ArgumentList @('/x', ('"'+$msi+'"'), '/qn', '/norestart', '/l*v', 'uninstall.log') -Wait -PassThru
+              if ($p.ExitCode -ne 0) { throw "MSI uninstall failed: $($p.ExitCode)" }
+              if (Test-Path (Join-Path $dest 'SpotDesk.exe')) { throw 'Executable not removed' }
+              Write-Host 'MSI_UNINSTALL_PASS'
+            }
+          }
+          Get-FileHash $msi -Algorithm SHA256
+      - name: Upload unsigned staging MSI
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: spotdesk-msi-staging-x64
+          path: output/*.msi
           if-no-files-found: error
           retention-days: 3
