@@ -57,6 +57,15 @@ def main():
         node(comp, "RegistryValue", Root="HKCU", Key=r"Software\Spotfor\SpotDesk-MSI-STAGING\Components",
              Name=cid, Value="1", Type="integer", KeyPath="yes")
         components.append(cid)
+    # Explicit cleanup for per-user profile directories (MSI ICE64).
+    for rel, directory in sorted(dirs.items()):
+        cid = ident("DC", rel)
+        guid = str(uuid.uuid5(uuid.NAMESPACE_URL, "spotdesk-staging-msi-v1/dir/" + rel))
+        comp = node(directory, "Component", Id=cid, Guid=guid)
+        node(comp, "RemoveFolder", Id=ident("RF", rel), On="uninstall")
+        node(comp, "RegistryValue", Root="HKCU", Key=r"Software\Spotfor\SpotDesk-MSI-STAGING\Components",
+             Name=cid, Value="1", Type="integer", KeyPath="yes")
+        components.append(cid)
     feature = node(product, "Feature", Id="SpotDeskClient", Title="SpotDesk STAGING client", Level="1")
     for cid in components:
         node(feature, "ComponentRef", Id=cid)
