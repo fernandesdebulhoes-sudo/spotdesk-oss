@@ -1,0 +1,137 @@
+name: SpotDesk R077 STAGING MSI upgrade qualification
+on:
+  push:
+    branches: [spotdesk/r077-msi-staging]
+    paths: ['.github/workflows/spotdesk-r077-msi.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify-msi:
+    if: github.ref == 'refs/heads/spotdesk/r077-msi-staging'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout pinned packaging source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Retrieve and verify both pinned CI artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $items = @(
+            @{name='baseline';id='16217781160';sha='3c451ce5c03c2641c0a9f329c8b7fbd6177c8cef19c0e298a8ff8ebf9ccf3478';source='7abae2721c72a1bd9c53f9ee1038defff9837e7b'},
+            @{name='candidate';id='16374908545';sha='503bcf1b320750af1bd52cb7dc606962c00863350c4a75e3add389386afc657f';source='b23c5e0660915161d55280e0941d3d25da9b4705'}
+          )
+          foreach ($item in $items) {
+            $zip=$item.name+'.zip'
+            $url='https://api.github.com/repos/fernandesdebulhoes-sudo/spotdesk-oss/actions/artifacts/'+$item.id+'/zip'
+            Invoke-WebRequest -Uri $url -Headers @{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json'} -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $item.sha) { throw 'Archive hash mismatch' }
+            Expand-Archive -Path $zip -DestinationPath $item.name
+            $dir=(Resolve-Path $item.name).Path
+            $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($line in Get-Content "$dir/SHA256SUMS.txt") {
+              if ($line -notmatch '^([a-fA-F0-9]{64})  (.+)$') { throw 'Invalid manifest' }
+              $hash=$Matches[1];$rel=$Matches[2]
+              $file=[IO.Path]::GetFullPath((Join-Path $dir $rel))
+              if (-not $file.StartsWith($dir+'\',[StringComparison]::OrdinalIgnoreCase) -or -not $seen.Add($file)) { throw 'Invalid manifest path' }
+              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { throw 'Manifest hash mismatch' }
+            }
+            if ($seen.Count -ne 93 -or @(Get-ChildItem $dir -File -Recurse).Count -ne 94) { throw 'Unexpected inventory' }
+            if ((Get-Content "$dir/BUILD-SOURCE.txt" -Raw) -notmatch [regex]::Escape($item.source)) { throw 'Unexpected source commit' }
+            Rename-Item "$dir/rustdesk.exe" SpotDesk.exe
+            Rename-Item "$dir/SHA256SUMS.txt" CI-UNSIGNED-SHA256SUMS.txt
+            Write-Host ("PINNED_"+$item.name+"_PASS="+$seen.Count)
+          }
+      - name: Build baseline and upgrade using existing per-user MSI generator
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          dotnet tool install wix --version 4.0.5 --tool-path .wix-tools
+          if ($LASTEXITCODE -ne 0) { throw 'WiX install failed' }
+          python res/msi/spotdesk_staging.py baseline baseline.wxs
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline WiX generation failed' }
+          python res/msi/spotdesk_staging.py candidate candidate.wxs
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate WiX generation failed' }
+          [xml]$doc=Get-Content candidate.wxs -Raw
+          $pkg=$doc.DocumentElement.SelectSingleNode('*[local-name()="Package"]')
+          if ($pkg.GetAttribute('Version') -ne '1.0.0' -or $pkg.GetAttribute('Scope') -ne 'perUser' -or $pkg.GetAttribute('UpgradeCode') -ne '8E96655A-358D-5CDC-AB55-8B58922F2021') { throw 'MSI baseline changed' }
+          $pkg.SetAttribute('Version','1.0.1')
+          $doc.Save((Join-Path (Get-Location) 'candidate.wxs'))
+          New-Item -ItemType Directory -Path output | Out-Null
+          & ./.wix-tools/wix.exe build -arch x64 baseline.wxs -o baseline.msi
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
+          & ./.wix-tools/wix.exe build -arch x64 candidate.wxs -o output/SpotDesk-V1.0.1-R077-STAGING-x64.msi
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+      - name: Qualify clean installation, actual upgrade and uninstall on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $old=(Resolve-Path baseline.msi).Path
+          $new=(Resolve-Path output/SpotDesk-V1.0.1-R077-STAGING-x64.msi).Path
+          $dest=Join-Path $env:LOCALAPPDATA 'SpotDesk-MSI-STAGING'
+          $cfg=Join-Path $env:APPDATA 'SpotDesk'
+          if (Test-Path $dest) { throw 'Unexpected pre-existing installation' }
+          if (Test-Path $cfg) { throw 'Unexpected pre-existing configuration' }
+          if (@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected service' }
+          if (@(Get-Process -Name SpotDesk,rustdesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected process' }
+          function Verify-Payload($name) {
+            $source=(Resolve-Path $name).Path
+            $count=0
+            Get-ChildItem $source -File -Recurse | ForEach-Object {
+              $rel=$_.FullName.Substring($source.Length+1)
+              $target=Join-Path $dest $rel
+              if (-not (Test-Path -LiteralPath $target)) { throw 'Missing installed file' }
+              if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash) { throw 'Installed file mismatch' }
+              $count++
+            }
+            if ($count -ne 94 -or @(Get-ChildItem $dest -File -Recurse).Count -ne 94) { throw 'Unexpected installed inventory' }
+            Write-Host ("PAYLOAD_"+$name+"_PASS="+$count)
+          }
+          function Invoke-Msi($operation,$file,$log) {
+            $p=Start-Process msiexec.exe -ArgumentList @($operation,('"'+$file+'"'),'/qn','/norestart','/l*v',$log) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw ("MSI exit "+$p.ExitCode) }
+          }
+          $oldInstalled=$false
+          $newInstalled=$false
+          try {
+            Invoke-Msi '/i' $old 'baseline-install.log'
+            $oldInstalled=$true
+            Verify-Payload 'baseline'
+            New-Item -ItemType Directory -Path $cfg | Out-Null
+            $marker=Join-Path $cfg 'r077-qa-marker.txt'
+            'disposable non-secret fixture' | Set-Content -LiteralPath $marker
+            $before=(Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
+            Invoke-Msi '/i' $new 'upgrade-install.log'
+            $newInstalled=$true
+            $oldInstalled=$false
+            Verify-Payload 'candidate'
+            if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $before) { throw 'Profile fixture changed' }
+            $apps=@(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'SpotDesk V1.0 STAGING' })
+            if ($apps.Count -ne 1 -or $apps[0].DisplayVersion -ne '1.0.1') { throw 'Upgrade inventory mismatch' }
+            if (@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected service' }
+            if (@(Get-Process -Name SpotDesk,rustdesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected launch' }
+            Write-Host 'R077_UPGRADE_PASS'
+            Write-Host 'R077_PROFILE_PRESERVED_PASS'
+          } finally {
+            if ($newInstalled) { Invoke-Msi '/x' $new 'upgrade-uninstall.log' }
+            elseif ($oldInstalled) { Invoke-Msi '/x' $old 'baseline-uninstall.log' }
+          }
+          if (Test-Path (Join-Path $dest 'SpotDesk.exe')) { throw 'Executable not removed' }
+          if (-not (Test-Path $marker)) { throw 'Uninstall removed profile fixture' }
+          Write-Host 'R077_UNINSTALL_PASS'
+          $hash=(Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  SpotDesk-V1.0.1-R077-STAGING-x64.msi" | Set-Content -LiteralPath output/SHA256SUMS.txt -Encoding utf8
+          Write-Host ("R077_MSI_SHA256="+$hash)
+      - name: Upload qualified unsigned STAGING MSI
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: spotdesk-r077-msi-staging-x64
+          path: output/
+          if-no-files-found: error
+          retention-days: 3
