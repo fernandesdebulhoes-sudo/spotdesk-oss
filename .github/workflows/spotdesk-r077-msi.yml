@@ -1,4 +1,4 @@
-name: SpotDesk R077 STAGING MSI upgrade qualification
+name: SpotDesk R089 STAGING MSI upgrade qualification
 on:
   push:
     branches: [spotdesk/r077-msi-staging]
@@ -24,8 +24,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $items = @(
-            @{name='baseline';id='16217781160';sha='3c451ce5c03c2641c0a9f329c8b7fbd6177c8cef19c0e298a8ff8ebf9ccf3478';source='7abae2721c72a1bd9c53f9ee1038defff9837e7b'},
-            @{name='candidate';id='16374908545';sha='503bcf1b320750af1bd52cb7dc606962c00863350c4a75e3add389386afc657f';source='b23c5e0660915161d55280e0941d3d25da9b4705'}
+            @{name='baseline';id='16374908545';sha='503bcf1b320750af1bd52cb7dc606962c00863350c4a75e3add389386afc657f';source='b23c5e0660915161d55280e0941d3d25da9b4705'},
+            @{name='candidate';id='16390553552';sha='a7b1e41a2ab5b45b3183f5db7f24d049e7b3914d12ec4c8b12bdf5a805694a27';source='43da006feeefa066c452f1d85ffe394900e5fe9d'}
           )
           foreach ($item in $items) {
             $zip=$item.name+'.zip'
@@ -48,32 +48,41 @@ jobs:
             Rename-Item "$dir/SHA256SUMS.txt" CI-UNSIGNED-SHA256SUMS.txt
             Write-Host ("PINNED_"+$item.name+"_PASS="+$seen.Count)
           }
-      - name: Build baseline and upgrade using existing per-user MSI generator
+      - name: Retrieve exact previously qualified 1.0.1 MSI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          Invoke-WebRequest -Uri 'https://api.github.com/repos/fernandesdebulhoes-sudo/spotdesk-oss/actions/artifacts/16383686227/zip' -Headers @{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json'} -OutFile baseline-msi.zip
+          if ((Get-FileHash baseline-msi.zip -Algorithm SHA256).Hash -ne '358639a8fe8ae445263da2d9d18702a58ab5083880f0aad01f0a2de514dd899e') { throw 'Baseline MSI archive mismatch' }
+          Expand-Archive -LiteralPath baseline-msi.zip -DestinationPath baseline-msi
+          $f='baseline-msi/SpotDesk-V1.0.1-R077-STAGING-x64.msi'
+          if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'c998db20ebf722b54a1b1db83a70ec78922c351bae366fbbd1985ee5eff32eeb') { throw 'Baseline MSI hash mismatch' }
+          Copy-Item -LiteralPath $f -Destination baseline.msi
+          Write-Host 'PINNED_PREVIOUS_MSI_PASS'
+      - name: Build upgrade using existing per-user MSI generator
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           dotnet tool install wix --version 4.0.5 --tool-path .wix-tools
           if ($LASTEXITCODE -ne 0) { throw 'WiX install failed' }
-          python res/msi/spotdesk_staging.py baseline baseline.wxs
-          if ($LASTEXITCODE -ne 0) { throw 'Baseline WiX generation failed' }
           python res/msi/spotdesk_staging.py candidate candidate.wxs
           if ($LASTEXITCODE -ne 0) { throw 'Candidate WiX generation failed' }
           [xml]$doc=Get-Content candidate.wxs -Raw
           $pkg=$doc.DocumentElement.SelectSingleNode('*[local-name()="Package"]')
           if ($pkg.GetAttribute('Version') -ne '1.0.0' -or $pkg.GetAttribute('Scope') -ne 'perUser' -or $pkg.GetAttribute('UpgradeCode') -ne '8E96655A-358D-5CDC-AB55-8B58922F2021') { throw 'MSI baseline changed' }
-          $pkg.SetAttribute('Version','1.0.1')
+          $pkg.SetAttribute('Version','1.0.2')
           $doc.Save((Join-Path (Get-Location) 'candidate.wxs'))
           New-Item -ItemType Directory -Path output | Out-Null
-          & ./.wix-tools/wix.exe build -arch x64 baseline.wxs -o baseline.msi
-          if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
-          & ./.wix-tools/wix.exe build -arch x64 candidate.wxs -o output/SpotDesk-V1.0.1-R077-STAGING-x64.msi
+          & ./.wix-tools/wix.exe build -arch x64 candidate.wxs -o output/SpotDesk-V1.0.2-R089-STAGING-x64.msi
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
       - name: Qualify clean installation, actual upgrade and uninstall on disposable runner
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $old=(Resolve-Path baseline.msi).Path
-          $new=(Resolve-Path output/SpotDesk-V1.0.1-R077-STAGING-x64.msi).Path
+          $new=(Resolve-Path output/SpotDesk-V1.0.2-R089-STAGING-x64.msi).Path
           $dest=Join-Path $env:LOCALAPPDATA 'SpotDesk-MSI-STAGING'
           $cfg=Join-Path $env:APPDATA 'SpotDesk'
           if (Test-Path $dest) { throw 'Unexpected pre-existing installation' }
@@ -135,11 +144,11 @@ jobs:
             $oldInstalled=$true
             Verify-Payload 'baseline'
             $oldProducts=@(Get-RelatedMsi)
-            if ($oldProducts.Count -ne 1 -or $oldProducts[0].Version -ne '1.0.0' -or $oldProducts[0].State -ne 5) { throw 'Baseline MSI registration mismatch' }
+            if ($oldProducts.Count -ne 1 -or $oldProducts[0].Version -ne '1.0.1' -or $oldProducts[0].State -ne 5) { throw 'Baseline MSI registration mismatch' }
             $oldCode=$oldProducts[0].Code
             Write-Host 'BASELINE_MSI_REGISTRATION_PASS'
             New-Item -ItemType Directory -Path $cfg | Out-Null
-            $marker=Join-Path $cfg 'r077-qa-marker.txt'
+            $marker=Join-Path $cfg 'r089-qa-marker.txt'
             'disposable non-secret fixture' | Set-Content -LiteralPath $marker
             $before=(Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
             Invoke-Msi '/i' $new 'upgrade-install.log'
@@ -148,13 +157,13 @@ jobs:
             Verify-Payload 'candidate'
             if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $before) { throw 'Profile fixture changed' }
             $products=@(Get-RelatedMsi)
-            if ($products.Count -ne 1 -or $products[0].Version -ne '1.0.1' -or $products[0].State -ne 5 -or $products[0].Code -eq $oldCode) { throw 'Upgrade MSI registration mismatch' }
+            if ($products.Count -ne 1 -or $products[0].Version -ne '1.0.2' -or $products[0].State -ne 5 -or $products[0].Code -eq $oldCode) { throw 'Upgrade MSI registration mismatch' }
             if ([SpotDeskMsiInventory]::MsiQueryProductStateW($oldCode) -ne -1) { throw 'Baseline MSI still registered' }
-            Write-Host 'R077_MSI_REGISTRATION_PASS'
+            Write-Host 'R089_MSI_REGISTRATION_PASS'
             if (@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected service' }
             if (@(Get-Process -Name SpotDesk,rustdesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected launch' }
-            Write-Host 'R077_UPGRADE_PASS'
-            Write-Host 'R077_PROFILE_PRESERVED_PASS'
+            Write-Host 'R089_UPGRADE_PASS'
+            Write-Host 'R089_PROFILE_PRESERVED_PASS'
           } finally {
             if ($newInstalled) { Invoke-Msi '/x' $new 'upgrade-uninstall.log' }
             elseif ($oldInstalled) { Invoke-Msi '/x' $old 'baseline-uninstall.log' }
@@ -162,14 +171,14 @@ jobs:
           if (Test-Path (Join-Path $dest 'SpotDesk.exe')) { throw 'Executable not removed' }
           if (-not (Test-Path $marker)) { throw 'Uninstall removed profile fixture' }
           if (@(Get-RelatedMsi).Count -ne 0) { throw 'MSI registration remained after uninstall' }
-          Write-Host 'R077_UNINSTALL_PASS'
+          Write-Host 'R089_UNINSTALL_PASS'
           $hash=(Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  SpotDesk-V1.0.1-R077-STAGING-x64.msi" | Set-Content -LiteralPath output/SHA256SUMS.txt -Encoding utf8
-          Write-Host ("R077_MSI_SHA256="+$hash)
+          "$hash  SpotDesk-V1.0.2-R089-STAGING-x64.msi" | Set-Content -LiteralPath output/SHA256SUMS.txt -Encoding utf8
+          Write-Host ("R089_MSI_SHA256="+$hash)
       - name: Upload qualified unsigned STAGING MSI
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: spotdesk-r077-msi-staging-x64
+          name: spotdesk-r089-msi-staging-x64
           path: output/
           if-no-files-found: error
           retention-days: 3
