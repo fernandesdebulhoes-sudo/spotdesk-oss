@@ -53,17 +53,29 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
-      - name: Install flutter
-        id: flutter
-        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
-        # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
-        # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
-        # the next step.
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          architecture: x64
+      - name: Install verified Flutter Windows SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FLUTTER_VERSION -ne '3.24.5') { throw 'SDK version requires a new pinned digest' }
+          $root = 'C:/hostedtoolcache/windows/flutter/stable-3.24.5-x64'
+          $archive = Join-Path $env:RUNNER_TEMP 'flutter_windows_3.24.5-stable.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'spotdesk-flutter-sdk'
+          if ((Test-Path $root) -or (Test-Path $extract)) { throw 'Unexpected pre-existing SDK directory' }
+          Invoke-WebRequest -Uri 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.24.5-stable.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac') { throw 'Flutter SDK SHA256 mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract
+          $src = Join-Path $extract 'flutter'
+          if (-not (Test-Path (Join-Path $src 'bin/flutter.bat'))) { throw 'Flutter SDK extraction failed' }
+          $commit = git -C $src rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne 'dec2ee5c1f98f8e84a7d5380c05eb8a3d0a81668') { throw 'Flutter SDK commit mismatch' }
+          New-Item -ItemType Directory -Force -Path (Split-Path $root) | Out-Null
+          Move-Item -LiteralPath $src -Destination $root
+          Remove-Item -LiteralPath $archive
+          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PUB_CACHE=$root/.pub-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$root/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host 'PINNED_WINDOWS_FLUTTER_SDK_PASS'
 
       - name: Replace engine with rustdesk custom flutter engine
         if: ${{ matrix.job.arch == 'x86_64' }}
