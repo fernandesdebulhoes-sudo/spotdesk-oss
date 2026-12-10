@@ -97,12 +97,47 @@ jobs:
             $p=Start-Process msiexec.exe -ArgumentList @($operation,('"'+$file+'"'),'/qn','/norestart','/l*v',$log) -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw ("MSI exit "+$p.ExitCode) }
           }
+          # Query Windows Installer itself instead of relying on one ARP registry view.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class SpotDeskMsiInventory {
+            [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            public static extern uint MsiEnumRelatedProductsW(string upgradeCode, uint reserved, uint index, StringBuilder productCode);
+            [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            public static extern uint MsiGetProductInfoW(string productCode, string property, StringBuilder value, ref uint length);
+            [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            public static extern int MsiQueryProductStateW(string productCode);
+          }
+          '@
+          function Get-RelatedMsi {
+            $upgrade='{8E96655A-358D-5CDC-AB55-8B58922F2021}'
+            for ([uint32]$i=0; $i -lt 32; $i++) {
+              $product=[Text.StringBuilder]::new(39)
+              $rc=[SpotDeskMsiInventory]::MsiEnumRelatedProductsW($upgrade,0,$i,$product)
+              if ($rc -eq 259) { return }
+              if ($rc -ne 0) { throw ("MSI enumeration error "+$rc) }
+              $code=$product.ToString()
+              $version=[Text.StringBuilder]::new(256)
+              [uint32]$len=256
+              $rc=[SpotDeskMsiInventory]::MsiGetProductInfoW($code,'VersionString',$version,[ref]$len)
+              if ($rc -ne 0) { throw ("MSI version query error "+$rc) }
+              [pscustomobject]@{Code=$code;Version=$version.ToString();State=[SpotDeskMsiInventory]::MsiQueryProductStateW($code)}
+            }
+            throw 'Unexpected related product count'
+          }
+          if (@(Get-RelatedMsi).Count -ne 0) { throw 'Unexpected pre-existing related MSI' }
           $oldInstalled=$false
           $newInstalled=$false
           try {
             Invoke-Msi '/i' $old 'baseline-install.log'
             $oldInstalled=$true
             Verify-Payload 'baseline'
+            $oldProducts=@(Get-RelatedMsi)
+            if ($oldProducts.Count -ne 1 -or $oldProducts[0].Version -ne '1.0.0' -or $oldProducts[0].State -ne 5) { throw 'Baseline MSI registration mismatch' }
+            $oldCode=$oldProducts[0].Code
+            Write-Host 'BASELINE_MSI_REGISTRATION_PASS'
             New-Item -ItemType Directory -Path $cfg | Out-Null
             $marker=Join-Path $cfg 'r077-qa-marker.txt'
             'disposable non-secret fixture' | Set-Content -LiteralPath $marker
@@ -112,8 +147,10 @@ jobs:
             $oldInstalled=$false
             Verify-Payload 'candidate'
             if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $before) { throw 'Profile fixture changed' }
-            $apps=@(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'SpotDesk V1.0 STAGING' })
-            if ($apps.Count -ne 1 -or $apps[0].DisplayVersion -ne '1.0.1') { throw 'Upgrade inventory mismatch' }
+            $products=@(Get-RelatedMsi)
+            if ($products.Count -ne 1 -or $products[0].Version -ne '1.0.1' -or $products[0].State -ne 5 -or $products[0].Code -eq $oldCode) { throw 'Upgrade MSI registration mismatch' }
+            if ([SpotDeskMsiInventory]::MsiQueryProductStateW($oldCode) -ne -1) { throw 'Baseline MSI still registered' }
+            Write-Host 'R077_MSI_REGISTRATION_PASS'
             if (@(Get-Service -Name SpotDesk,RustDesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected service' }
             if (@(Get-Process -Name SpotDesk,rustdesk -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Unexpected launch' }
             Write-Host 'R077_UPGRADE_PASS'
@@ -124,6 +161,7 @@ jobs:
           }
           if (Test-Path (Join-Path $dest 'SpotDesk.exe')) { throw 'Executable not removed' }
           if (-not (Test-Path $marker)) { throw 'Uninstall removed profile fixture' }
+          if (@(Get-RelatedMsi).Count -ne 0) { throw 'MSI registration remained after uninstall' }
           Write-Host 'R077_UNINSTALL_PASS'
           $hash=(Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  SpotDesk-V1.0.1-R077-STAGING-x64.msi" | Set-Content -LiteralPath output/SHA256SUMS.txt -Encoding utf8
