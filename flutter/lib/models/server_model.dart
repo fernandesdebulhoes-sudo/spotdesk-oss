@@ -50,6 +50,9 @@ class ServerModel with ChangeNotifier {
 
   final List<Client> _clients = [];
 
+  bool get hasPendingConsent =>
+      _clients.any((client) => !client.authorized && !client.disconnected);
+
   Timer? cmHiddenTimer;
 
   final _wakelockKey = UniqueKey();
@@ -172,7 +175,7 @@ class ServerModel with ChangeNotifier {
             }
           } else {
             _zeroClientLengthCounter = 0;
-            if (!hideCm) showCmWindow();
+            if (!hideCm || (isWindows && hasPendingConsent)) showCmWindow();
           }
         }
       }
@@ -522,7 +525,7 @@ class ServerModel with ChangeNotifier {
     if (desktopType == DesktopType.cm) {
       if (_clients.isEmpty) {
         hideCmWindow();
-      } else if (!hideCm) {
+      } else if (!hideCm || (isWindows && hasPendingConsent)) {
         showCmWindow();
       }
     }
@@ -566,7 +569,8 @@ class ServerModel with ChangeNotifier {
         _clients.removeAt(index_disconnected);
         tabController.remove(index_disconnected);
       }
-      if (desktopType == DesktopType.cm && !hideCm) {
+      if (desktopType == DesktopType.cm &&
+          (!hideCm || (isWindows && hasPendingConsent))) {
         showCmWindow();
       }
       scrollToBottom();
@@ -585,13 +589,24 @@ class ServerModel with ChangeNotifier {
         closable: false,
         onTap: () {},
         page: desktop.buildConnectionCard(client)));
+    if (isWindows && hasPendingConsent) {
+      cmHiddenTimer?.cancel();
+      cmHiddenTimer = null;
+    }
     Future.delayed(Duration.zero, () async {
-      if (!hideCm) windowOnTop(null);
+      if (isWindows && hasPendingConsent) {
+        await showCmWindow();
+      } else if (!hideCm) {
+        await windowOnTop(null);
+      }
     });
     // Only do the hidden task when on Desktop.
-    if (client.authorized && isDesktop) {
+    if (client.authorized && isDesktop &&
+        !(isWindows && hasPendingConsent)) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm) windowManager.minimize();
+        if (!hideCm && !(isWindows && hasPendingConsent)) {
+          windowManager.minimize();
+        }
         cmHiddenTimer = null;
       });
     }
