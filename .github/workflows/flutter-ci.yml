@@ -58,7 +58,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:FLUTTER_VERSION -ne '3.24.5') { throw 'SDK version requires a new pinned digest' }
-          $root = 'C:/hostedtoolcache/windows/flutter/stable-3.24.5-x64'
+          $root = Join-Path $env:RUNNER_TEMP 'spotdesk-flutter-3.24.5-x64'
           $archive = Join-Path $env:RUNNER_TEMP 'flutter_windows_3.24.5-stable.zip'
           $extract = Join-Path $env:RUNNER_TEMP 'spotdesk-flutter-sdk'
           if ((Test-Path $root) -or (Test-Path $extract)) { throw 'Unexpected pre-existing SDK directory' }
@@ -86,7 +86,7 @@ jobs:
           # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          Move-Item -Force windows-x64-release/* (Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release')
 
       - name: Patch flutter
         # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
