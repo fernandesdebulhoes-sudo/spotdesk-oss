@@ -6695,6 +6695,33 @@ async fn start_ipc(
                 .unwrap()
                 .push(crate::run_me(args)?);
         }
+        // SpotDesk STAGING: Windows Flutter CM cold-start can reach the old
+        // retry limit before its IPC listener is ready. Allow a bounded
+        // startup window; never authorize a connection without the CM.
+        #[cfg(windows)]
+        {
+            let startup_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if rx_to_cm.is_closed() || tokio::time::Instant::now() >= startup_deadline {
+                    break;
+                }
+                sleep(0.3).await;
+                if rx_to_cm.is_closed() || tokio::time::Instant::now() >= startup_deadline {
+                    break;
+                }
+                if let Ok(Ok(s)) = tokio::time::timeout_at(
+                    startup_deadline,
+                    crate::ipc::connect(1000, "_cm"),
+                )
+                .await
+                {
+                    stream = Some(s);
+                    break;
+                }
+            }
+        }
+        #[cfg(not(windows))]
         for _ in 0..20 {
             sleep(0.3).await;
             if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
