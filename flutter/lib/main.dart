@@ -297,11 +297,39 @@ void runConnectionManagerScreen() async {
     await showCmWindow(isStartup: true);
   }
   setResizable(false);
+  // An incoming request may arrive before the first window is ready.
+  if (isWindows && gFFI.serverModel.hasPendingConsent) {
+    await showCmWindow();
+  }
   // Start the uni links handler and redirect links to Native, not for Flutter.
   listenUniLinks(handleByFlutter: false);
 }
 
 bool _isCmReadyToShow = false;
+bool _presentingPendingCm = false;
+
+// Only presentation: authorization remains the existing explicit Accept action.
+Future<void> _presentPendingCm() async {
+  if (!_isCmReadyToShow || _presentingPendingCm ||
+      !gFFI.serverModel.hasPendingConsent) return;
+  _presentingPendingCm = true;
+  try {
+    final minimized = await windowManager.isMinimized();
+    final visible = await windowManager.isVisible();
+    final opacity = await windowManager.getOpacity();
+    if (!gFFI.serverModel.hasPendingConsent) return;
+    if (opacity != 1 || minimized || !visible) {
+      await windowManager.setOpacity(1);
+      await windowManager.setSizeAlignment(
+          kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+      if (minimized) await windowManager.restore();
+      await windowManager.show();
+      await windowManager.focus();
+    }
+  } finally {
+    _presentingPendingCm = false;
+  }
+}
 
 showCmWindow({bool isStartup = false}) async {
   if (isStartup) {
@@ -319,6 +347,10 @@ showCmWindow({bool isStartup = false}) async {
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
+    if (isWindows && gFFI.serverModel.hasPendingConsent) {
+      await _presentPendingCm();
+      return;
+    }
     if (await windowManager.getOpacity() != 1) {
       await windowManager.setOpacity(1);
       await windowManager.focus();
@@ -331,6 +363,11 @@ showCmWindow({bool isStartup = false}) async {
 }
 
 hideCmWindow({bool isStartup = false}) async {
+  // Never conceal a pending owner decision via an idle-state update.
+  if (!isStartup && isWindows && gFFI.serverModel.hasPendingConsent) {
+    await _presentPendingCm();
+    return;
+  }
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: kConnectionManagerWindowSizeClosedChat);
