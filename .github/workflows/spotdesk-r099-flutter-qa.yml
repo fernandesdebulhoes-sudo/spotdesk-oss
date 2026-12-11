@@ -1,0 +1,63 @@
+name: SpotDesk R099 Flutter regression tests
+on:
+  push:
+    branches: [spotdesk/r099-flutter-qa-staging]
+    paths: ['.github/workflows/spotdesk-r099-flutter-qa.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  flutter-qa:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact installed Windows source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 43da006feeefa066c452f1d85ffe394900e5fe9d
+          persist-credentials: false
+          submodules: recursive
+      - name: Restore previously qualified generated bridge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 43da006feeefa066c452f1d85ffe394900e5fe9d
+          gh api repos/fernandesdebulhoes-sudo/spotdesk-oss/actions/artifacts/16385843423/zip > "$RUNNER_TEMP/bridge.zip"
+          echo "d28ebd1a62ccf5ee74c9046b3f0edc9e6ab3e1621c336876db3592acb481d26b  $RUNNER_TEMP/bridge.zip" | sha256sum -c
+          python3 - "$RUNNER_TEMP/bridge.zip" <<'PY'
+          import sys,zipfile,pathlib
+          allowed={"src/bridge_generated.rs","src/bridge_generated.io.rs","flutter/lib/generated_bridge.dart","flutter/lib/generated_bridge.freezed.dart","flutter/macos/Runner/bridge_generated.h","flutter/ios/Runner/bridge_generated.h"}
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              files=[n for n in z.namelist() if not n.endswith("/")]
+              assert set(files)==allowed and len(files)==len(allowed), files
+              for n in files:
+                  p=pathlib.Path(n)
+                  p.parent.mkdir(parents=True,exist_ok=True)
+                  p.write_bytes(z.read(n))
+          print("PINNED_BRIDGE_PASS")
+          PY
+      - name: Install exact Flutter SDK and apply existing CI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 2 https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz -o "$RUNNER_TEMP/flutter.tar.xz"
+          echo "a7c82f551a9eae018e078f6bb186171e5a77920d35a3d75a61d9a593d0a9e4ae  $RUNNER_TEMP/flutter.tar.xz" | sha256sum -c
+          tar -xf "$RUNNER_TEMP/flutter.tar.xz" -C "$RUNNER_TEMP"
+          git config --global --add safe.directory "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = dec2ee5c1f98f8e84a7d5380c05eb8a3d0a81668
+          git -C "$RUNNER_TEMP/flutter" apply --check "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          git -C "$RUNNER_TEMP/flutter" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_SUPPRESS_ANALYTICS=true" >> "$GITHUB_ENV"
+          echo PINNED_SDK_AND_PATCH_PASS
+      - name: Restore locked dependencies
+        working-directory: flutter
+        run: |
+          flutter --version
+          flutter pub get --enforce-lockfile
+      - name: Execute existing approval and window geometry tests
+        working-directory: flutter
+        run: |
+          flutter test --no-pub --reporter expanded test/request_approval_menu_test.dart test/windows_cm_window_position_test.dart
